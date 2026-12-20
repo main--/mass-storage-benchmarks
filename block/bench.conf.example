@@ -1,0 +1,41 @@
+# Copy to bench.conf next to bench.sh and fill in. bench.conf is ignored by Git.
+
+# A Storage Box of its own, not a live one: the script mounts it itself and refuses the box behind LIVE_MOUNTS.
+# Turn on SSH and Samba support for it in Hetzner's console. See README.md for the key and known_hosts.
+BOX_HOST=USER.your-storagebox.de
+
+# Mount points of a production box on this host, if any, CIFS mount first: the bench refuses that box, never blocks
+# its addresses, and `preflight` prints their options to compare with the ones bench.sh uses.
+LIVE_MOUNTS=""
+BOX_USER=USER
+BOX_PORT=23                           # SSH; port 23 takes keys
+BOX_KEY=/root/.ssh/slowbench
+BOX_KNOWN_HOSTS=/root/.ssh/known_hosts
+BOX_SHARE=backup                      # CIFS share: backup for the main account
+BOX_CIFS_CREDENTIALS=/root/.slowbench-cifs   # username=... and password=... lines, mode 600
+
+# The scratch directory on the box, seen two ways. `preflight` checks that they are the same directory.
+BOX_DIR=slowbench                     # through CIFS, relative to the share
+BOX_SFTP_PATH=/home/slowbench         # through SFTP: the share is /home there
+
+# Local scratch space on the root filesystem: images, caches, results, and the mounts. Uses up to about
+# JFS_CACHE_GB + 2 GiB; `run` refuses to start if that would leave under 18% of it free (the kubelet evicts pods below 15%).
+WORK=/var/tmp/slowbench
+JUICEFS=/var/tmp/slowbench/bin/juicefs
+
+# Sizes. Lower FILES first if the current chain turns out to be very slow.
+IMG_GB=20              # virtual size of the block images (sparse)
+BLOCK_REGION=2G        # region of the block device that fio uses
+RUNTIME=30             # seconds per timed fio job
+FILES=2000             # small files per round
+SYNC_FILES=200         # files created with fsync
+FILE_SIZE=4096
+TREE_SRC=/usr/share/doc
+TREE_MAX=2000          # regular files taken from TREE_SRC
+BIG_MB=1024            # size of the large-file test
+JFS_CACHE_GB=3         # JuiceFS local cache
+WC_GB=2                # dm-writecache size for nbdkit-wc
+NBD_CONNS=1            # NBD connections for the nbdkit cases; each is its own SSH session
+FS_TIMEOUT=5400        # seconds before a case's filesystem tests are stopped
+DRAIN_TIMEOUT=1800     # seconds to wait for write-back caches to empty
+DROP_CACHES=1          # drop the host's page cache before cold phases
