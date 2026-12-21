@@ -1,0 +1,4 @@
+*
+!bench/
+bench/bench.conf
+**/__pycache__

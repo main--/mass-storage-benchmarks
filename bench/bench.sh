@@ -4,20 +4,23 @@
 #   bench.sh preflight          check settings, tools, SSH access and the box's SFTP extensions
 #   bench.sh list               list the cases
 #   bench.sh run all|CASE...    run cases into a new results directory (RUN=dir to add to an existing one)
+#   bench.sh probe              what the S3 bucket supports (conditional PUT, ranged GET, multipart)
 #   bench.sh report [DIR]       summarise a run (default: the latest)
-#   bench.sh outage CASE MIN... block the bench box for MIN minutes while outage.py writes, then check what survived
+#   bench.sh outage CASE MIN... block the box (or S3) for MIN minutes while a writer writes, then check what survived
 #   bench.sh abort CASE MIN...  as outage, but pull the kill switch while still blocked, then attach again
 #   bench.sh punch              punch holes into files through a fresh CIFS mount and show whether the box frees the space
 #   bench.sh cleanup [--remote] tear down whatever a crashed run left behind; --remote also deletes the scratch data on the box
 #
-# Each case builds its stack, runs fio on its block device and fsbench.py on its filesystem, then tears it down.
+# Each case builds its stack, runs fio on its block device and fsbench.py on its filesystem (or s3bench.py on its S3
+# API), then tears it down.
 set -Eeuo pipefail
 trap 'e=$? l=$LINENO; printf "%s ERROR: %s exited %s (line %s)\n" "$(date +%T)" "$BASH_COMMAND" "$e" "$l" >&2' ERR
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONF=${CONF:-$HERE/bench.conf}
 
-ALL="local cifs sftp current loop-luks-cifs loop-luks-cifs-wt nbdkit nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio nbdkit-wc qcow-cifs qcow-ssh jfs-sqlite-wb jfs-redis-wb jfs-redis"
+ALL="local cifs sftp current loop-luks-cifs loop-luks-cifs-wt nbdkit nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio nbdkit-wc qcow-cifs qcow-ssh jfs-sqlite-wb jfs-redis-wb jfs-redis s3backer zerofs s3-hetzner s3-rclone s3-versitygw"
+S3_CASES="s3backer zerofs s3-hetzner"  # cases that use Hetzner Object Storage: their outage blocks S3, not the box
 declare -A DESC=(
   [local]="ceiling: loop on a file on the root filesystem -> LUKS2 -> XFS"
   [cifs]="raw Storage Box over CIFS with the live mount's options, no encryption; block: loop on a file there"
@@ -38,6 +41,11 @@ declare -A DESC=(
   [jfs-sqlite-wb]="JuiceFS over SFTP, SQLite metadata, writeback; block: loop on a file there"
   [jfs-redis-wb]="JuiceFS over SFTP, Redis metadata (appendfsync always), writeback; block: loop on a file there"
   [jfs-redis]="JuiceFS over SFTP, Redis metadata, no writeback; block: loop on a file there"
+  [s3backer]="s3backer's nbdkit plugin on Hetzner Object Storage, 64 KiB objects -> NBD -> LUKS2 -> XFS"
+  [zerofs]="ZeroFS on Hetzner Object Storage (its own encryption) -> NBD -> XFS"
+  [s3-hetzner]="S3 API: Hetzner Object Storage itself"
+  [s3-rclone]="S3 API: rclone serve s3 on the box over SFTP, objects as files, no cache"
+  [s3-versitygw]="S3 API: versitygw's posix backend with --fsync on XFS on nbdkit-cifs-dio"
 )
 
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
@@ -51,18 +59,30 @@ need() { local t; for t; do command -v "$t" >/dev/null || die "missing tool: $t 
 source "$CONF"
 LIVE_MOUNTS=${LIVE_MOUNTS:-}
 : "${BOX_HOST:?} ${BOX_USER:?} ${BOX_PORT:?} ${BOX_KEY:?} ${BOX_KNOWN_HOSTS:?} ${BOX_SHARE:?} ${BOX_CIFS_CREDENTIALS:?}"
-: "${BOX_DIR:?} ${BOX_SFTP_PATH:?} ${WORK:?} ${JUICEFS:?}"
+: "${BOX_DIR:?} ${BOX_SFTP_PATH:?} ${WORK:?}"
 REDIS_PORT=6391
+RCLONE_PORT=6392 VERSITYGW_PORT=6393
+# Hetzner Object Storage, for the S3 cases; checked when one runs
+S3_ENDPOINT=${S3_ENDPOINT:-} S3_REGION=${S3_REGION:-} S3_BUCKET=${S3_BUCKET:-} S3_PREFIX=${S3_PREFIX:-slowbench/}
+S3_CREDENTIALS=${S3_CREDENTIALS:-} S3_HOST=${S3_ENDPOINT#*://}; S3_HOST=${S3_HOST%%/*}
+BIN=$WORK/bin  # the tools, unless set; the container sets them
+JUICEFS=${JUICEFS:-$BIN/juicefs}
+ZEROFS=${ZEROFS:-$BIN/zerofs} RCLONE=${RCLONE:-$BIN/rclone} VERSITYGW=${VERSITYGW:-$BIN/versitygw}
+S3BACKER_PLUGIN=${S3BACKER_PLUGIN:-$BIN/nbdkit-s3backer-plugin.so}
 BOX_MNT=$WORK/mnt/box            # the bench box's share, mounted by this script
 CIFS_DIR=$BOX_MNT/$BOX_DIR       # the scratch directory on it
 
 # Guards: the bench never uses the live box, and scratch data only ever goes under WORK.
+# The host's mounts, for LIVE_MOUNTS. In the container, container.sh passes a snapshot of the host's table as HOST_MOUNTS.
+HOST_MOUNTS=${HOST_MOUNTS:-}
+host_findmnt() { findmnt ${HOST_MOUNTS:+-F "$HOST_MOUNTS"} "$@"; }
+
 validate_conf() {
   case $WORK in /var/tmp/?*|/root/?*|/srv/?*) ;; *) die "WORK should be a dedicated directory on the root filesystem";; esac
   case $BOX_DIR in ""|.|..|/*|*/..|../*|*/../*) die "BOX_DIR must be a subdirectory of the share";; esac
   local live
   [[ -z $LIVE_MOUNTS ]] && return 0
-  live=$(findmnt -rno SOURCE "${LIVE_MOUNTS%% *}" 2>/dev/null || true)
+  live=$(host_findmnt -rno SOURCE "${LIVE_MOUNTS%% *}" 2>/dev/null || true)
   case ${live,,} in *"//${BOX_HOST,,}/"*) die "BOX_HOST is the live box behind ${LIVE_MOUNTS%% *}; use a separate one";; esac
 }
 validate_conf
@@ -132,6 +152,7 @@ mkloop_dsync() {  # file: loop device with direct I/O on the file opened O_DSYNC
 }
 
 luks() {  # dev name: format, then open
+  [[ $1 != "${NBD_DEV:-}" ]] || NBD_LUKS=1  # so the abort test opens it again
   cryptsetup luksFormat -q --type luks2 --sector-size 4096 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
     --key-file "$WORK/run/key" "$1"
   luks_open "$1" "$2"
@@ -157,12 +178,14 @@ remote_image() {  # sparse image file on the box, created through CIFS
   IMAGE_FILE=$CIFS_DIR/$1
 }
 
-# nbdkit on IMAGE: its file plugin if IMAGE is an absolute path (a file in the CIFS mount), else its ssh plugin on
-# $BOX_SFTP_PATH/IMAGE. Extra args are filters and their parameters; `dsync` opens a file image O_DSYNC, and `direct`
-# O_DSYNC and O_DIRECT.
+# nbdkit on IMAGE: its file plugin if IMAGE is an absolute path (a file in the CIFS mount), the plugin and parameters
+# in NBD_PLUGIN if IMAGE is -, else its ssh plugin on $BOX_SFTP_PATH/IMAGE. Extra args are filters and their
+# parameters; `dsync` opens a file image O_DSYNC, and `direct` O_DSYNC and O_DIRECT.
 nbdkit_attach() {
-  NBD_ARGS=("$@") NBD_CONNS_USED=$NBD_CONNS  # for reattach in the abort test
+  # for the abort test: what to kill, and how to attach again
+  NBD_REATTACH=(nbdkit_attach "$@") NBD_CONNS_USED=$NBD_CONNS NBD_PIDFILE=$WORK/run/$1.nbdkit.pid NBD_WAIT_CIFS=
   local name=$1 image=$2; shift 2
+  [[ $image != /* ]] || NBD_WAIT_CIFS=1
   local filters=() params=() a dsync= direct=0
   for a; do
     case $a in --filter=*) filters+=("$a");; dsync) dsync=1;; direct) dsync=1 direct=1;; *) params+=("$a");; esac
@@ -173,6 +196,7 @@ nbdkit_attach() {
   local plugin=(ssh host="$BOX_HOST" port="$BOX_PORT" user="$BOX_USER" path="$BOX_SFTP_PATH/$image"
     identity="$BOX_KEY" known-hosts="$BOX_KNOWN_HOSTS" verify-remote-host=true)
   [[ $image != /* ]] || plugin=(file file="$image")
+  [[ $image != - ]] || plugin=("${NBD_PLUGIN[@]}")
   local launch=()
   if [[ -n $dsync ]]; then
     # The file plugin can't open O_DSYNC, but serves an open descriptor (fd=), whose flags its dup() keeps. With
@@ -203,12 +227,17 @@ os.execvp(sys.argv[3], sys.argv[3:])' "$image" "$direct")
   # the flags column is the open flags in hex; O_DSYNC is 0x1000, O_DIRECT 0x4000
   [[ -z $dsync ]] || log "CIFS handle: $(grep -F "${image##*/}" /proc/fs/cifs/open_files 2>/dev/null | head -n 1 || echo 'not listed')"
   if command -v nbdinfo >/dev/null; then nbdinfo "nbd+unix:///?socket=$sock" >"$OUT/nbdinfo.txt" 2>&1 || true; fi
+  nbd_connect "$name" "$sock"
+}
+
+# NBD_TIMEOUT=0 leaves the timeout unset: the kernel then waits for the server however long it takes, instead of
+# failing requests. The outage test uses that; the benchmark keeps 600 s so a hung case can't stall the run.
+nbd_connect() {  # name socket [nbd-client args]
+  local name=$1 sock=$2; shift 2
   free_nbd; local dev=$REPLY
-  # NBD_TIMEOUT=0 leaves the timeout unset: the kernel then waits for nbdkit however long it takes, instead of failing
-  # requests. The outage test uses that; the benchmark keeps 600 s so a hung case can't stall the run.
   local timeout=(-t "${NBD_TIMEOUT:-600}")
   [[ ${NBD_TIMEOUT:-600} != 0 ]] || timeout=()
-  nbd-client -unix "$sock" "$dev" -b 4096 -C "$NBD_CONNS" "${timeout[@]}" >/dev/null
+  nbd-client -unix "$sock" "$dev" -b 4096 -C "$NBD_CONNS" "${timeout[@]}" "$@" >/dev/null
   attached "$dev"; on_cleanup nbd_detach "$dev"
   NBD_DEV=$dev NBD_NAME=$name
   REPLY=$dev
@@ -444,6 +473,168 @@ setup_jfs_redis() { jfs_setup jfs-redis redis 0; }
 post_jfs_sqlite_wb() { jfs_drain; }
 post_jfs_redis_wb() { jfs_drain; }
 
+# ---- S3 ----
+
+need_s3() {
+  : "${S3_ENDPOINT:?set S3_ENDPOINT in bench.conf} ${S3_REGION:?} ${S3_BUCKET:?} ${S3_CREDENTIALS:?}"
+  [[ -f $S3_CREDENTIALS ]] || die "missing $S3_CREDENTIALS (see README.md)"
+}
+# s3bench.py against the case's S3 API: S3_URL, S3_KEYS, S3_BKT, S3_PFX and S3_REG, set by the case
+s3py() {  # S3PY_TIMEOUT: give up after that many seconds
+  local pre=(); [[ -n ${S3PY_TIMEOUT:-} ]] && pre=(timeout "$S3PY_TIMEOUT")
+  "${pre[@]}" python3 -I "$HERE/s3bench.py" --endpoint "$S3_URL" --region "$S3_REG" --bucket "$S3_BKT" --creds "$S3_KEYS" \
+    --prefix "$S3_PFX" "$@"
+}
+s3_hetzner_env() {  # prefix: s3py on Hetzner Object Storage under S3_PREFIX/prefix, deleted when the case ends
+  need_s3
+  S3_URL=$S3_ENDPOINT S3_KEYS=$S3_CREDENTIALS S3_BKT=$S3_BUCKET S3_REG=$S3_REGION S3_PFX=$S3_PREFIX$1
+  on_cleanup s3py rm
+}
+s3_alloc() {  # MiB under S3_PFX; ZeroFS reclaims trimmed space in the background, so wait until it settles
+  local prev=-1 cur i
+  for ((i = 0; i < 12; i++)); do
+    sleep 15
+    cur=$(s3py du) || cur='?'
+    [[ $cur == "$prev" ]] && break
+    prev=$cur
+  done
+  REPLY=$cur
+}
+gw_keys() {  # random keys for a local gateway
+  S3_KEYS=$WORK/run/gw.creds
+  printf 'slowbench:%s\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" >"$S3_KEYS"; chmod 600 "$S3_KEYS"
+  on_cleanup rm -f "$S3_KEYS"
+}
+wait_port() {  # port pid name
+  local i
+  for i in {1..100}; do
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+    kill -0 "$2" 2>/dev/null || die "$3 exited, see its log in $OUT"
+    sleep 0.2
+  done
+  die "$3 did not listen on port $1"
+}
+
+# s3backer 2.x as an nbdkit plugin, so the kill switch and reattach work as for the other NBD cases. Its own retries
+# give up after --maxRetryPause (30 s by default); a day makes it wait out an outage instead. Blocks of 64 KiB, the
+# smallest size Hetzner bills; writes are cached for --blockCacheWriteDelay (250 ms) and a flush or FUA writes them out.
+setup_s3backer() {
+  need nbdkit
+  [[ -f $S3BACKER_PLUGIN ]] || die "missing $S3BACKER_PLUGIN (see README.md)"
+  s3_hetzner_env s3backer/
+  NBD_PLUGIN=("$S3BACKER_PLUGIN" "bucket=$S3_BUCKET" "s3b_prefix=$S3_PFX" "s3b_baseURL=$S3_ENDPOINT/"
+    "s3b_region=$S3_REGION" s3b_no-vhost=true "s3b_accessFile=$S3_CREDENTIALS" "s3b_size=${IMG_GB}G"
+    s3b_blockSize=64k s3b_listBlocks=true s3b_force=true s3b_maxRetryPause=86400000 s3b_timeout=30)
+  nbdkit_attach s3backer -
+  echo 64 >"/sys/block/${REPLY#/dev/}/queue/max_sectors_kb" || true  # one request per block, as s3backer suggests
+  luks "$REPLY" s3backer; BLOCKDEV=$REPLY USAGE=s3
+}
+
+# ZeroFS serves files in .nbd/ on its filesystem as NBD exports; the export is created through its 9P server. ZeroFS
+# encrypts, so no LUKS. Telemetry off. If the bucket lacks conditional PUT (`bench.sh probe`), ZeroFS needs Redis.
+zerofs_start() {
+  local dir=$WORK/run/zerofs
+  mkdir -p "$dir" "$WORK/cache/zerofs"
+  local cp=
+  if [[ ${S3_CONDITIONAL_PUT:-yes} == yes ]]; then
+    log "ZeroFS: conditional writes by the object store (S3_CONDITIONAL_PUT=yes)"
+  else
+    [[ -s $WORK/run/redis/pid ]] || redis_start; cp="conditional_put = \"redis://127.0.0.1:$REDIS_PORT\""
+    log "ZeroFS: conditional writes through Redis (S3_CONDITIONAL_PUT=${S3_CONDITIONAL_PUT})"
+  fi
+  cat >"$dir/zerofs.toml" <<EOF
+[cache]
+dir = "$WORK/cache/zerofs"
+disk_size_gb = $JFS_CACHE_GB.0
+memory_size_gb = 1.0
+
+[storage]
+url = "s3://$S3_BUCKET/${S3_PFX%/}"
+encryption_password = "\${ZEROFS_PASSWORD}"
+
+[aws]
+access_key_id = "\${AWS_ACCESS_KEY_ID}"
+secret_access_key = "\${AWS_SECRET_ACCESS_KEY}"
+region = "$S3_REGION"
+endpoint = "$S3_ENDPOINT"
+$cp
+
+[servers.ninep]
+addresses = ["127.0.0.1:5564"]
+unix_socket = "$dir/9p.sock"
+
+[servers.nbd]
+addresses = ["127.0.0.1:10809"]
+unix_socket = "$dir/nbd.sock"
+
+[telemetry]
+enabled = false
+EOF
+  rm -f "$dir/9p.sock" "$dir/nbd.sock"
+  ZEROFS_PASSWORD=$(head -c 32 "$WORK/run/key") AWS_ACCESS_KEY_ID=$(cut -d: -f1 "$S3_CREDENTIALS") \
+    AWS_SECRET_ACCESS_KEY=$(cut -d: -f2- "$S3_CREDENTIALS") "$ZEROFS" run -c "$dir/zerofs.toml" >>"$OUT/zerofs.log" 2>&1 &
+  echo $! >"$WORK/run/zerofs.pid"; on_cleanup kill_pidfile "$WORK/run/zerofs.pid"
+  local i
+  for i in {1..150}; do [[ -S $dir/nbd.sock && -S $dir/9p.sock ]] && return 0; kill -0 $! 2>/dev/null || break; sleep 0.2; done
+  die "ZeroFS did not start: $(tail -n 5 "$OUT/zerofs.log")"
+}
+zerofs_attach() {
+  zerofs_start
+  NBD_REATTACH=(zerofs_attach) NBD_CONNS_USED=$NBD_CONNS NBD_PIDFILE=$WORK/run/zerofs.pid NBD_WAIT_CIFS=
+  nbd_connect zerofs "$WORK/run/zerofs/nbd.sock" -N slowbench
+}
+setup_zerofs() {
+  need nbd-client
+  [[ -x $ZEROFS ]] || die "missing $ZEROFS (see README.md)"
+  s3_hetzner_env zerofs/
+  on_cleanup rm -rf "$WORK/cache/zerofs"
+  zerofs_start
+  local m=$WORK/mnt/zerofs-9p
+  mkdir -p "$m"
+  mount -t 9p -o trans=unix,version=9p2000.L "$WORK/run/zerofs/9p.sock" "$m"
+  mkdir -p "$m/.nbd"; truncate -s "${IMG_GB}G" "$m/.nbd/slowbench"
+  umount "$m"
+  kill_pidfile "$WORK/run/zerofs.pid"  # zerofs_attach starts it again, as the abort test does
+  zerofs_attach; BLOCKDEV=$REPLY USAGE=s3
+}
+
+setup_s3_hetzner() { s3_hetzner_env s3-hetzner/; S3_API=1; }
+
+# No cache (--vfs-cache-mode off): a PUT returns once the object is on the box. rclone's SFTP backend doesn't fsync, so
+# it may still be only in the box's memory. shell_type=none: no shell commands on the box.
+setup_s3_rclone() {
+  [[ -x $RCLONE ]] || die "missing $RCLONE (see README.md)"
+  gw_keys
+  mkdir -p "$CIFS_DIR/s3-rclone"; on_cleanup rm_scratch "$CIFS_DIR/s3-rclone"
+  local remote=":sftp,host=$BOX_HOST,port=$BOX_PORT,user=$BOX_USER,key_file=$BOX_KEY,known_hosts_file=$BOX_KNOWN_HOSTS,shell_type=none:$BOX_SFTP_PATH/s3-rclone"
+  "$RCLONE" serve s3 "$remote" --addr "127.0.0.1:$RCLONE_PORT" --auth-key "$(tr : , <"$S3_KEYS")" \
+    --vfs-cache-mode off --contimeout 10s --timeout 30s --log-file "$OUT/rclone.log" --log-level INFO &
+  echo $! >"$WORK/run/rclone.pid"; on_cleanup kill_pidfile "$WORK/run/rclone.pid"
+  wait_port "$RCLONE_PORT" $! rclone
+  S3_URL=http://127.0.0.1:$RCLONE_PORT S3_BKT=slowbench S3_REG=us-east-1 S3_PFX= S3_CREATE=--create-bucket S3_API=1
+}
+
+# versitygw stores each object as a file, metadata in xattrs; --fsync syncs file and directory before it answers.
+setup_s3_versitygw() {
+  [[ -x $VERSITYGW ]] || die "missing $VERSITYGW (see README.md)"
+  setup_nbdkit_cifs_dio
+  local m=$WORK/mnt/s3-versitygw
+  mkfs.xfs -q -f -K "$BLOCKDEV"
+  mkdir -p "$m"; mount -o noatime "$BLOCKDEV" "$m"; on_cleanup umount_if "$m"
+  gw_keys
+  ROOT_ACCESS_KEY=$(cut -d: -f1 "$S3_KEYS") ROOT_SECRET_KEY=$(cut -d: -f2- "$S3_KEYS") \
+    "$VERSITYGW" --port "127.0.0.1:$VERSITYGW_PORT" posix --fsync "$m" >>"$OUT/versitygw.log" 2>&1 &
+  echo $! >"$WORK/run/versitygw.pid"; on_cleanup kill_pidfile "$WORK/run/versitygw.pid"
+  wait_port "$VERSITYGW_PORT" $! versitygw
+  S3_URL=http://127.0.0.1:$VERSITYGW_PORT S3_BKT=slowbench S3_REG=us-east-1 S3_PFX= S3_CREATE=--create-bucket S3_API=1
+  BLOCKDEV= IMAGE_FILE=  # the gateway's, not for fio or the discard check
+}
+
+s3_tests() {
+  log "S3 API tests on $S3_URL"
+  S3PY_TIMEOUT=$FS_TIMEOUT s3py ${S3_CREATE:-} bench "$OUT/s3.jsonl" || warn "S3 tests ended early (exit $?)"
+}
+
 # ---- tests ----
 
 drop() { [[ $DROP_CACHES == 1 ]] || return 0; sync; echo 3 >/proc/sys/vm/drop_caches; }
@@ -514,27 +705,31 @@ punch_test() {
 # committed (it skips the whole extent, fs/xfs/xfs_discard.c), counted in a trace instance of our own.
 trim() {
   local t=/sys/kernel/tracing/instances/slowbench
+  # The container has no tracefs of its own; the mount stays in its namespace.
+  mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
   mkdir -p "$t" 2>/dev/null && echo 1 >"$t/events/xfs/xfs_discard_busy/enable" 2>/dev/null || t=
   TRIM=$(fstrim -v "$1" 2>&1) || warn "fstrim failed: $TRIM"
   BUSY=?; [[ -z $t ]] || { BUSY=$(grep -c xfs_discard_busy "$t/trace" || true); rmdir "$t"; }
 }
 
+space() { if [[ $USAGE == s3 ]]; then s3_alloc; else image_alloc; fi; }
+
 discard_check() {  # mnt: does deleting data free space on the box? Trims, writes 1 GiB, deletes it, trims again.
-  [[ -n $IMAGE_FILE ]] || return 0
+  [[ -n $IMAGE_FILE || $USAGE == s3 ]] || return 0
   local mnt=$1 dmax before full after busy1
-  dmax=$(cat "/sys/class/block/$(basename "$(readlink -f "$BLOCKDEV")")/queue/discard_max_bytes")
+  dmax=$(cat "/sys/dev/block/$((0x$(stat -Lc %t "$BLOCKDEV"))):$((0x$(stat -Lc %T "$BLOCKDEV")))/queue/discard_max_bytes")
   log "discard check (discard_max_bytes=$dmax)"
   # fio and the filesystem tests leave freed blocks behind, and mkfs.xfs -K trims nothing: trim first, for a baseline.
   # XFS frees a deleted file's blocks in the background, and fstrim skips them until that's committed: sync first.
   sync; trim "$mnt"; busy1=$BUSY; sync
-  image_alloc; before=$REPLY
+  space; before=$REPLY
   head -c 1G /dev/urandom >"$mnt/discard.bin"; sync
-  image_alloc; full=$REPLY
+  space; full=$REPLY
   rm -f "$mnt/discard.bin"
   sync; trim "$mnt"; sync
-  image_alloc; after=$REPLY
+  space; after=$REPLY
   echo "discard_max_bytes=$dmax before=$before full=$full after=$after busy=$busy1,$BUSY" >"$OUT/discard.txt"
-  log "image on the box: $before MiB trimmed, $full MiB with 1 GiB written, $after MiB after deleting it and fstrim ($TRIM); extents skipped as busy: $busy1, $BUSY"
+  log "image on the box or in S3: $before MiB trimmed, $full MiB with 1 GiB written, $after MiB after deleting it and fstrim ($TRIM); extents skipped as busy: $busy1, $BUSY"
 }
 
 block_on_native() {  # a loop device on a file in the filesystem under test
@@ -551,12 +746,14 @@ run_one() {
   exec > >(tee -a "$OUT/log.txt") 2>&1
   trap run_cleanup EXIT
   log "case $c: ${DESC[$c]}"
-  NATIVE_FS= NATIVE_BLOCKFILE= BLOCKDEV= LOOP_MODE= QEMU_CACHE= IMAGE_FILE=
+  NATIVE_FS= NATIVE_BLOCKFILE= BLOCKDEV= LOOP_MODE= QEMU_CACHE= IMAGE_FILE= USAGE= S3_URL= S3_CREATE= S3_API=
   "setup_${c//-/_}"
   echo "${DESC[$c]}" >"$OUT/stack.txt"
   [[ -n $LOOP_MODE ]] && echo "loop: $LOOP_MODE" >>"$OUT/stack.txt"
   [[ -n $QEMU_CACHE ]] && echo "qemu cache: $QEMU_CACHE" >>"$OUT/stack.txt"
-  if [[ -n $NATIVE_FS ]]; then
+  if [[ -n $S3_API ]]; then
+    s3_tests
+  elif [[ -n $NATIVE_FS ]]; then
     mkdir -p "$NATIVE_FS"; on_cleanup rm_scratch "$NATIVE_FS"
     fs_tests "$NATIVE_FS"
     block_on_native
@@ -573,8 +770,8 @@ run_one() {
 
 # ---- outage test ----
 
-OUTAGE_CASES="nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio loop-luks-cifs loop-luks-cifs-wt"
-ABORT_CASES="nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio"  # a hard CIFS mount has no kill switch
+OUTAGE_CASES="nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio loop-luks-cifs loop-luks-cifs-wt s3backer zerofs s3-hetzner s3-rclone s3-versitygw"
+ABORT_CASES="nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio s3backer zerofs"  # a hard CIFS mount has no kill switch
 OUTAGE_WARMUP=60       # seconds of writing before the box is blocked
 OUTAGE_AFTER=60        # seconds of writing once writes have resumed
 OUTAGE_RECOVERY=1800   # seconds to wait for writes to resume after unblocking
@@ -582,12 +779,14 @@ NFT_TABLE=slowbench_outage
 
 addrs_of() { getent ahosts "$1" | awk '{print $1}' | sort -u; }
 
-# Only the bench box's addresses get blocked; refuse if the live box shares any of them.
-outage_guard() {
-  BOX_ADDRS=$(addrs_of "$BOX_HOST")
-  [[ -n $BOX_ADDRS ]] || die "can't resolve $BOX_HOST"
+# Only the bench box's addresses get blocked, or the S3 endpoint's for the S3 cases; refuse if the live box shares any.
+outage_guard() {  # case
+  local host=$BOX_HOST
+  [[ " $S3_CASES " != *" $1 "* ]] || { need_s3; host=$S3_HOST; }
+  BOX_ADDRS=$(addrs_of "$host")
+  [[ -n $BOX_ADDRS ]] || die "can't resolve $host"
   local src live
-  src=$(findmnt -rno SOURCE "${LIVE_MOUNTS%% *}" 2>/dev/null || true); live=${src#//}; live=${live%%/*}
+  src=$(host_findmnt -rno SOURCE "${LIVE_MOUNTS%% *}" 2>/dev/null || true); live=${src#//}; live=${live%%/*}
   if [[ -z $live ]]; then
     warn "no live box mounted (LIVE_MOUNTS), so its addresses can't be checked"
   elif [[ -n $(comm -12 <(echo "$BOX_ADDRS") <(addrs_of "$live")) ]]; then
@@ -620,7 +819,8 @@ xfs_check() {  # dev: read-only check; a dirty log is replayed by mounting first
   REPLY=$rc
 }
 
-# Builds the case with XFS, starts the writer, writes for OUTAGE_WARMUP and blocks the box. Sets MNT, WRITER, SINCE, N_BLOCK.
+# Builds the case with XFS (or its S3 API), starts the writer, writes for OUTAGE_WARMUP and blocks the box. Sets MNT,
+# WRITER, SINCE, N_BLOCK.
 outage_start() {  # case result-name
   c=$1 OUT=$RUN/$2
   mkdir -p "$OUT"
@@ -628,19 +828,22 @@ outage_start() {  # case result-name
   trap run_cleanup EXIT
   NBD_TIMEOUT=0
   log "$2: ${DESC[$c]}"
-  NATIVE_FS= BLOCKDEV= LOOP_MODE= QEMU_CACHE= NBD_DEV=
+  NATIVE_FS= BLOCKDEV= LOOP_MODE= QEMU_CACHE= NBD_DEV= NBD_LUKS= S3_URL= S3_CREATE= S3_API= MNT=
   "setup_${c//-/_}"
-  [[ -n $BLOCKDEV ]] || die "$c has no block device"
+  [[ -n $BLOCKDEV || -n $S3_API ]] || die "$c has no block device"
   echo "${DESC[$c]}" >"$OUT/stack.txt"
-  MNT=$WORK/mnt/$c
-  mkfs.xfs -q -f -K "$BLOCKDEV"
-  mkdir -p "$MNT"; mount -o noatime "$BLOCKDEV" "$MNT"; on_cleanup umount_if "$MNT"
-  mkdir -p "$MNT/data"
+  if [[ -z $S3_API ]]; then
+    MNT=$WORK/mnt/$c
+    mkfs.xfs -q -f -K "$BLOCKDEV"
+    mkdir -p "$MNT"; mount -o noatime "$BLOCKDEV" "$MNT"; on_cleanup umount_if "$MNT"
+    mkdir -p "$MNT/data"
+  fi
   nft add table inet "$NFT_TABLE"; on_cleanup nft delete table inet "$NFT_TABLE"
   nft add chain inet "$NFT_TABLE" inbound '{ type filter hook input priority -10; policy accept; }'
   SINCE=$(date '+%Y-%m-%d %H:%M:%S')
   trace_start
-  python3 -I "$HERE/outage.py" write "$MNT/data" "$OUT/acked.txt" "$OUT/events.jsonl" &
+  if [[ -n $S3_API ]]; then s3py ${S3_CREATE:-} write "$OUT/acked.txt" "$OUT/events.jsonl" &
+  else python3 -I "$HERE/outage.py" write "$MNT/data" "$OUT/acked.txt" "$OUT/events.jsonl" & fi
   WRITER=$!; echo "$WRITER" >"$WORK/run/writer.pid"; on_cleanup kill_pidfile "$WORK/run/writer.pid"
   wait_sampling "$OUTAGE_WARMUP" before
   N_BLOCK=$(acked)
@@ -736,7 +939,9 @@ outage_one() {  # case minutes
     warn "writes did not resume within ${OUTAGE_RECOVERY}s"
   fi
   stop_writer 120
-  if [[ $STUCK == no ]] && timeout 300 umount "$MNT"; then check_and_verify
+  if [[ -n $S3_API ]]; then
+    VERIFY=$(s3py verify "$OUT/acked.txt") || true
+  elif [[ $STUCK == no ]] && timeout 300 umount "$MNT"; then check_and_verify
   else warn "could not unmount, so no xfs_repair or verification"; fi
   # longest time between two increases of the acknowledged count, in the 2-5 s resolution of the timeline
   stall=$(awk 'NR == 1 { t = $1; n = $3; next } $3 > n { if ($1 - t > m) m = $1 - t; t = $1; n = $3 } END { print m + 0 }' "$OUT/timeline.txt")
@@ -772,8 +977,8 @@ abort_one() {  # case minutes
   [[ -n $NBD_DEV ]] || die "abort needs an NBD case"
   # nbd-client -d alone hangs: it sends a disconnect to nbdkit, which reads nothing while a request is stuck in the
   # retry filter (one request at a time per connection). Killing nbdkit closes the socket; then -d fails what's left.
-  log "kill switch: kill -9 nbdkit, then nbd-client -d $NBD_DEV, with the box still blocked"
-  kill -9 "$(cat "$WORK/run/$NBD_NAME.nbdkit.pid")" || warn "killing nbdkit failed"
+  log "kill switch: kill -9 the NBD server, then nbd-client -d $NBD_DEV, with the box still blocked"
+  kill -9 "$(cat "$NBD_PIDFILE")" || warn "killing the NBD server failed"
   nbd-client -d "$NBD_DEV" || warn "nbd-client -d failed"
   for ((i = 0; i < 120; i++)); do
     if (( $(errors) > e0 )) || ! kill -0 "$WRITER" 2>/dev/null; then freed=$i; break; fi
@@ -789,10 +994,10 @@ abort_one() {  # case minutes
   log "unblocked"
   if [[ $unmounted == yes && -n $NBD_DEV ]]; then
     local NBD_CONNS=$NBD_CONNS_USED name=$NBD_NAME
-    luks_close "slowbench-$name"
-    kill_pidfile "$WORK/run/$name.nbdkit.pid"
-    [[ ${NBD_ARGS[1]} != /* ]] || wait_cifs
-    if nbdkit_attach "${NBD_ARGS[@]}" && luks_open "$REPLY" "$name"; then
+    [[ -z $NBD_LUKS ]] || luks_close "slowbench-$name"
+    kill_pidfile "$NBD_PIDFILE"
+    [[ -z $NBD_WAIT_CIFS ]] || wait_cifs
+    if "${NBD_REATTACH[@]}" && { [[ -z $NBD_LUKS ]] || luks_open "$REPLY" "$name"; }; then
       BLOCKDEV=$REPLY reattached=yes
       check_and_verify
     fi
@@ -846,25 +1051,41 @@ preflight() {
   echo bye | sftp_box -vvv 2>&1 | grep -o 'Server supports extension.*' | sed 's/^/  /' || log "  (none listed)"
   log "tools:"
   for t in fio python3 losetup cryptsetup mkfs.xfs dmsetup nbdkit nbd-client nbdinfo qemu-img qemu-nbd \
-           ssh-agent openssl valkey-server redis-server ecryptfs-add-passphrase fuse-overlayfs "$JUICEFS"; do
-    printf '  %-16s %s\n' "${t##*/}" "$(command -v "$t" || echo missing)" >&2
+           ssh-agent openssl valkey-server redis-server ecryptfs-add-passphrase fuse-overlayfs "$JUICEFS" \
+           "$ZEROFS" "$RCLONE" "$VERSITYGW" "$S3BACKER_PLUGIN"; do
+    printf '  %-28s %s\n' "${t##*/}" "$(command -v "$t" || { [[ -f $t ]] && echo "$t"; } || echo missing)" >&2
   done
   if ls /usr/lib/*/qemu/block-ssh.so >/dev/null 2>&1; then log "  qemu ssh driver: found"; else log "  qemu ssh driver: missing (qemu-block-extra)"; fi
   df -h "$WORK" "$BOX_MNT" >&2
   log "live chain, to compare with the options in setup_current and CIFS_OPTS:"
   for t in ${LIVE_MOUNTS:-}; do
-    printf '  %s\n' "$(findmnt -no TARGET,FSTYPE,OPTIONS --mountpoint "$t" || echo "$t: not mounted")" >&2
+    printf '  %s\n' "$(host_findmnt -no TARGET,FSTYPE,OPTIONS --mountpoint "$t" || echo "$t: not mounted")" >&2
   done
   log "tree: $(tar -tf "$WORK/tree.tar" | wc -l) files from $TREE_SRC"
+  if [[ -n $S3_BUCKET ]]; then probe; else log "S3_BUCKET not set: no S3 cases"; fi
+}
+
+probe() {
+  need_s3
+  OUT=$WORK; S3_URL=$S3_ENDPOINT S3_KEYS=$S3_CREDENTIALS S3_BKT=$S3_BUCKET S3_REG=$S3_REGION S3_PFX=$S3_PREFIX
+  log "S3 bucket $S3_BUCKET at $S3_ENDPOINT:"
+  s3py probe >&2
 }
 
 env_info() {
   {
     echo "date: $(date -Is)"; echo "kernel: $(uname -r)"; echo "cpus: $(nproc)"; free -g | sed -n 2p
-    for t in fio nbdkit qemu-img cryptsetup "$JUICEFS"; do command -v "$t" >/dev/null && echo "$("$t" --version 2>&1 | head -n 1)"; done
+    for t in fio nbdkit qemu-img cryptsetup "$JUICEFS" "$ZEROFS" "$RCLONE" "$VERSITYGW"; do
+      command -v "$t" >/dev/null && echo "$("$t" --version 2>&1 | head -n 1)"
+    done
+    [[ -f $S3BACKER_PLUGIN ]] && echo "s3backer: $(nbdkit --dump-plugin "$S3BACKER_PLUGIN" 2>/dev/null | sed -n 's/^version=//p')"
     echo "settings: IMG_GB=$IMG_GB BLOCK_REGION=$BLOCK_REGION RUNTIME=$RUNTIME FILES=$FILES SYNC_FILES=$SYNC_FILES FILE_SIZE=$FILE_SIZE TREE_MAX=$TREE_MAX BIG_MB=$BIG_MB JFS_CACHE_GB=$JFS_CACHE_GB WC_GB=$WC_GB NBD_CONNS=$NBD_CONNS DROP_CACHES=$DROP_CACHES"
     echo "box addresses: $(getent ahosts "$BOX_HOST" | awk '{print $1}' | sort -u | tr '\n' ' ')"
     { ping -c 5 -q "$BOX_HOST" 2>&1 || true; } | tail -n 2
+    if [[ -n $S3_HOST ]]; then
+      echo "S3 endpoint addresses: $(getent ahosts "$S3_HOST" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+      { ping -c 5 -q "$S3_HOST" 2>&1 || true; } | tail -n 1
+    fi
   } >>"$RUN/env.txt"
 }
 
@@ -884,6 +1105,10 @@ emergency_cleanup() {
       esac
     done <"$WORK/run/attached"
     rm -f "$WORK/run/attached"
+  fi
+  if [[ ${1:-} == --remote && -n $S3_BUCKET ]]; then
+    S3_URL=$S3_ENDPOINT S3_KEYS=$S3_CREDENTIALS S3_BKT=$S3_BUCKET S3_REG=$S3_REGION S3_PFX=$S3_PREFIX
+    OUT=$WORK; s3py rm || warn "could not delete $S3_PREFIX in $S3_BUCKET"
   fi
   for m in "$WORK"/run/*.pid "$WORK"/run/redis/pid; do [[ -f $m ]] && kill_pidfile "$m"; done
   umount_if "$BOX_MNT_HARD" || umount -l "$BOX_MNT_HARD"
@@ -918,7 +1143,7 @@ case ${1:-} in
     need nft journalctl xfs_repair
     prepare
     box_mount; trap box_umount EXIT
-    outage_guard
+    outage_guard "$c"
     RUN=${RUN:-$WORK/results/outage-$(date +%Y%m%d-%H%M%S)}; export RUN BOX_ADDRS; mkdir -p "$RUN"
     env_info
     for m; do bash "$0" "_$cmd" "$c" "$m" || warn "$cmd $c $m failed, see the log.txt in $RUN"; done
@@ -926,11 +1151,12 @@ case ${1:-} in
     ;;
   _outage) outage_one "$2" "$3";;
   _abort) abort_one "$2" "$3";;
+  probe) prepare; probe;;
   punch)
     box_umount; box_mount; trap 'run_cleanup; box_umount' EXIT
     punch_test
     ;;
   report) python3 -I "$HERE/report.py" "${2:-$(ls -td "$WORK"/results/*/ | head -n 1)}";;
   cleanup) emergency_cleanup "${2:-}";;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
 esac

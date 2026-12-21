@@ -5,7 +5,7 @@ import os
 import sys
 
 ORDER = ("local cifs sftp current loop-luks-cifs loop-luks-cifs-wt nbdkit nbdkit-fua nbdkit-fua4 nbdkit-cifs-fua nbdkit-cifs-rr nbdkit-cifs-wt nbdkit-cifs-dio nbdkit-wc "
-         "qcow-cifs qcow-ssh jfs-sqlite-wb jfs-redis-wb jfs-redis").split()
+         "qcow-cifs qcow-ssh jfs-sqlite-wb jfs-redis-wb jfs-redis s3backer zerofs s3-hetzner s3-rclone s3-versitygw").split()
 
 
 def fio(case_dir, name):
@@ -56,6 +56,33 @@ def fs_phases(d):
     return phases
 
 
+def s3_phases(d):
+    phases = {}
+    try:
+        with open(os.path.join(d, "s3.jsonl")) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                phases[(rec["phase"], rec["size"], rec["conc"])] = rec
+    except OSError:
+        pass
+    return phases
+
+
+def s3cell(rec, latency):
+    """ops/s, with p50/p99 ms for the one-at-a-time phases"""
+    if rec is None:
+        return "–"
+    if rec["errors"] and not rec["ops"]:
+        return "err"
+    cell = num(rec["ops"])
+    if latency:
+        cell += f" ({num(rec['p50_ms'], 1)}/{num(rec['p99_ms'], 1)})"
+    return cell + (" err" if rec["errors"] else "")
+
+
 def rate(p, name):
     rec = p.get(name)
     if rec is None:
@@ -88,6 +115,8 @@ def main():
     run = sys.argv[1].rstrip("/")
     present = [c for c in os.listdir(run) if os.path.isdir(os.path.join(run, c))]
     cases = [c for c in ORDER if c in present] + sorted(c for c in present if c not in ORDER)
+    api = lambda c: c.startswith("s3-")  # noqa: E731  S3 API cases: no block device or filesystem
+    stacks = [c for c in cases if not api(c)]
     out = [f"# Storage benchmark {os.path.basename(run)}", "", "```", read(os.path.join(run, "env.txt")), "```", ""]
 
     out += ["## Block device", "",
@@ -95,13 +124,13 @@ def main():
             "(cifs, current, jfs-*) the device is a loop device on a file in that filesystem.", ""]
     out += table(["case", "seq write MB/s", "seq read MB/s", "4k rand read IOPS qd32", "4k rand read ms qd1",
                   "p99 ms", "4k rand write IOPS qd32", "4k write+flush ms qd1"],
-                 [[c] + block_row(os.path.join(run, c)) for c in cases])
+                 [[c] + block_row(os.path.join(run, c)) for c in stacks])
 
     out += ["", "## Filesystem: small files", "",
             "Per second. `cold` means the page cache was dropped first. `durable` writes, fsyncs and renames each "
             "file and fsyncs its directory. `chown` is what kubelet does for `fsGroup`.", ""]
     rows = []
-    for c in cases:
+    for c in stacks:
         p = fs_phases(os.path.join(run, c))
         rows.append([c] + [rate(p, n) for n in
                            ("create", "durable_create", "stat_cold", "read_cold", "chown_cold", "rename", "delete")])
@@ -113,7 +142,7 @@ def main():
             "Discard: the image's space on the box in MiB, after a first `fstrim`, with 1 GiB written, and after "
             "deleting it and `fstrim` again.", ""]
     rows = []
-    for c in cases:
+    for c in stacks:
         d = os.path.join(run, c)
         p = fs_phases(d)
         drain = dict(kv.split("=", 1) for kv in read(os.path.join(d, "drain.txt")).split() if "=" in kv)
@@ -131,6 +160,34 @@ def main():
     out += table(["case", "tree extract s", "tree stat cold s", "tree delete s", "write MiB/s", "read cold MiB/s",
                   "drain", "discard MiB"], rows)
 
+    s3cases = [c for c in cases if api(c) or s3_phases(os.path.join(run, c))]
+    if s3cases:
+        out += ["", "## S3 API", "",
+                "s3bench.py: objects per second, and in brackets the median and 99th percentile in ms. x16: 16 "
+                "requests in parallel; x1: one at a time. put+head is a PUT followed by a HEAD, as Stalwart writes "
+                "by default. Large: one 256 MiB object in 16 MiB parts, MiB/s.", ""]
+        cols = [("put", 4096, 16), ("put", 4096, 1), ("put+head", 4096, 1), ("get", 4096, 16), ("get", 4096, 1),
+                ("head", 4096, 16), ("list", None, 1), ("delete", 4096, 16), ("put", 65536, 16),
+                ("get", 65536, 16), ("put", 1048576, 16), ("get", 1048576, 16)]
+        label = lambda size: "" if not size else f"{size // 2**20}M" if size >= 2**20 else f"{size // 1024}k"  # noqa: E731
+        head = ["case"] + [f"{ph} {label(size)} x{conc}".replace("  ", " ") for ph, size, conc in cols] \
+            + ["large put MiB/s", "large get MiB/s"]
+        rows = []
+        for c in s3cases:
+            p = s3_phases(os.path.join(run, c))
+            row = [c]
+            for key in cols:
+                rec = p.get(key)
+                if key[0] == "list":
+                    row.append(num(rec["seconds"] * 1000) + " ms" if rec and not rec["errors"] else "–")
+                else:
+                    row.append(s3cell(rec, key[2] == 1))
+            for big in ("big_put", "big_get"):
+                rec = next((r for k, r in p.items() if k[0] == big), None)
+                row.append(num(rec.get("mib_s")) if rec and not rec["errors"] else ("err" if rec else "–"))
+            rows.append(row)
+        out += table(head, rows)
+
     out += ["", "## Stacks and errors", ""]
     for c in cases:
         d = os.path.join(run, c)
@@ -141,8 +198,11 @@ def main():
                 out.append(f"  - {name}: {rec['error']}")
         missing = [n for n in ("seqwrite", "seqread", "randread-qd32", "randread-qd1", "randwrite-qd32", "syncwrite-qd1")
                    if fio(d, n) is None]
-        if missing:
+        if missing and not api(c):
             out.append(f"  - fio failed or missing: {', '.join(missing)} (see log.txt)")
+        for key, rec in s3_phases(d).items():
+            if rec["errors"]:
+                out.append(f"  - S3 {' '.join(str(k) for k in key if k)}: {rec['errors']} errors, e.g. {rec['error']}")
         info = read(os.path.join(d, "nbdinfo.txt"))
         flags = [l.strip() for l in info.splitlines() if l.strip().startswith(("can_flush", "can_fua", "can_multi_conn"))]
         if flags:

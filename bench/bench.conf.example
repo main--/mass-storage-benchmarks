@@ -18,10 +18,20 @@ BOX_CIFS_CREDENTIALS=/root/.slowbench-cifs   # username=... and password=... lin
 BOX_DIR=slowbench                     # through CIFS, relative to the share
 BOX_SFTP_PATH=/home/slowbench         # through SFTP: the share is /home there
 
+# Hetzner Object Storage, for the cases s3backer, zerofs and s3-hetzner (leave S3_BUCKET empty to skip them). A
+# bucket of its own; S3_PREFIX/ in it is scratch space that `cleanup --remote` deletes. The credentials file holds one
+# ACCESS_KEY_ID:SECRET line, mode 600. The outage test drops every packet from the endpoint's addresses, so nothing
+# else on this host should use that location's Object Storage meanwhile.
+S3_ENDPOINT=https://hel1.your-objectstorage.com
+S3_REGION=hel1
+S3_BUCKET=
+S3_PREFIX=slowbench/
+S3_CREDENTIALS=/root/.slowbench-s3
+S3_CONDITIONAL_PUT=yes  # no if `bench.sh probe` finds either kind missing: ZeroFS then uses Redis for them
+
 # Local scratch space on the root filesystem: images, caches, results, and the mounts. Uses up to about
 # JFS_CACHE_GB + 2 GiB; `run` refuses to start if that would leave under 18% of it free (the kubelet evicts pods below 15%).
 WORK=/var/tmp/slowbench
-JUICEFS=/var/tmp/slowbench/bin/juicefs
 
 # Sizes. Lower FILES first if the current chain turns out to be very slow.
 IMG_GB=20              # virtual size of the block images (sparse)

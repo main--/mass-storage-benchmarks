@@ -11,7 +11,7 @@ fuse-overlayfs. That chain was slow with small files, so these tests looked for 
   remount and nothing lost that was acknowledged;
 - **able to free space:** deleted data must be discarded on the box, or the image only ever grows.
 
-The suite is in [`block/`](block/README.md). Results here are the final numbers per case; the raw data isn't
+The suite is in [`bench/`](bench/README.md). Results here are the final numbers per case; the raw data isn't
 published.
 
 ## Result
@@ -27,6 +27,9 @@ with every acknowledged write intact, frees space on `fstrim`, and writes as fas
 | tree of 2,000 files extracted | 32 s | 0.3 s |
 | 4k random writes/s, queue depth 32 | 804 | 22,054 |
 
+Hetzner Object Storage does no better, as a place for the block device or as an S3 API for a service's blobs: see
+[below](#hetzner-object-storage-and-s3-apis).
+
 ## Setup
 
 - **Host:** Debian 13, Linux 6.12.111, 20 CPUs, 62 GiB of memory; nbdkit 1.42.3, fio 3.39, cryptsetup 2.7.5, qemu
@@ -34,7 +37,9 @@ with every acknowledged write intact, frees space on `fstrim`, and writes as fas
 - **Box:** a Storage Box of its own, about 0.33 ms away; everything on the network peaks at about 1 Gbit/s.
 - **Settings:** 20 GiB sparse images, fio on a 2 GiB region for 30 s per job, 2,000 small files of 4 KiB (200 of them
   durable), one NBD connection unless noted. Cold phases drop the page cache first.
-- **When:** 2026-11-26 to 2026-12-02. Each case below shows its latest run.
+- **When:** 2026-11-26 to 2026-12-02, on the host. Each case below shows its latest run. The S3 cases ran on
+  2026-12-21, in the suite's container image, with `nbdkit-cifs-dio` again for comparison: its block numbers came
+  within a few percent of the earlier runs; durable creates varied between 164 and 290 a second across runs.
 
 ## Cases
 
@@ -143,7 +148,7 @@ test waited for XFS's background frees (see below).
 
 ## Outages
 
-[`outage.py`](block/outage.py) writes 50 files of 64 KiB a second; a file counts once it and its directory are
+[`outage.py`](bench/outage.py) writes 50 files of 64 KiB a second; a file counts once it and its directory are
 fsynced. An nftables rule drops every packet from the box for 2 minutes (within TCP's retransmissions and CIFS's
 180 s before it declares the box dead) or 20 minutes (beyond both). The kill switch pulls the plug on purpose after 5
 minutes with the box still blocked (`kill -9` nbdkit, then `nbd-client -d`), then attaches again once it's back.
@@ -195,6 +200,54 @@ after the timeout, and `nbdkit-cifs-fua`.
 
 - Whether the box honours write-through and whether its fsync reaches its disks. Nothing on the client can tell.
 - What happens when the box restarts and loses writes it had acknowledged.
+
+## Hetzner Object Storage and S3 APIs
+
+Two more questions, with a bucket in Hetzner's `hel1` location and s3backer 2.1.6, ZeroFS 2.3.7, rclone 1.76.0 and
+versitygw 1.11.0. The answer to both is no.
+
+**Is Hetzner Object Storage a better place for the block device than the box?** `s3backer`: s3backer's nbdkit plugin,
+one object per 64 KiB block, LUKS2, XFS. `zerofs`: ZeroFS, its own encryption, a local cache and an LSM tree in the
+bucket, NBD, XFS. Both are slower than `nbdkit-cifs-dio` everywhere but ZeroFS's sequential fio numbers, which its
+local cache takes in:
+
+| case | seq write MB/s | seq read MB/s | 4k rand read IOPS qd32 | 4k write+flush ms qd1 | create/s | durable/s | 1 GiB write MiB/s | discard MiB |
+|---|---|---|---|---|---|---|---|---|
+| s3backer | 39 | 35 | 606 | 27.9 | 3,879 | 19 | 18 | 149 → 1173 → 149 |
+| zerofs | 119 | 119 | 256 | 96.5 | 4,361 | 0.4 | 16 | 7641 → 10293 → 10294 |
+| nbdkit-cifs-dio, same day | 117 | 111 | 25,784 | 1.1 | 18,373 | 290 | 110 | 148 → 1172 → 148 |
+
+**Can a service skip the block device and keep its blobs in S3?** Mail servers like Stalwart can. `s3-hetzner`:
+Hetzner Object Storage itself. `s3-rclone`: `rclone serve s3` on the box over SFTP, one file per object, no cache.
+`s3-versitygw`: versitygw's posix backend with `--fsync` on XFS on `nbdkit-cifs-dio`. Objects of random bytes, like
+encrypted blobs. Medians in ms, one request at a time unless noted:
+
+| case | PUT 4k | PUT 4k, then HEAD | GET 4k | PUT 1M | PUT 4k x16, /s | GET 4k x16, /s | LIST 2,000 keys | 256 MiB put / get, MiB/s |
+|---|---|---|---|---|---|---|---|---|
+| s3-hetzner | 16.8 | 21.5 | 7.9 | 44.2 | 203 | 181 | 164 | 102 / 102 |
+| s3-rclone | 10.1 | 7.0 | 4.7 | 23.6 | 182 | 516 | 148 | 102 / 77 |
+| s3-versitygw | 10.1 | 9.7 | 1.0 | 23.3 | 233 | 496 | 121 | 102 / 102 |
+
+Each is fast enough for one host's mail, but none is faster than a filesystem: on `nbdkit-cifs-dio`, a file written,
+fsynced and renamed, with its directory fsynced, took 3.4 ms (290 a second). A service that can keep its blobs on a
+filesystem is better off on that, with nothing in between. The outage test wasn't run for these cases.
+
+Learned on the way:
+
+- **Hetzner Object Storage rejects `If-Match`, even with the current ETag;** `If-None-Match: *` works. ZeroFS needs both
+  to fence writers, so on Hetzner it also needs Redis. `bench.sh probe` checks both ways.
+- **ZeroFS waits for uploads on every fsync:** 2.7 s per durable file. Deleted data wasn't freed within three minutes
+  of `fstrim`, and the bucket held 7.5 GiB after the first one, for a 20 GiB device of which fio had written 2 GiB.
+- **s3backer works and frees space** (a trim deletes the block's object), but each flush means uploads: 28 ms for a 4k
+  write and flush. Its own block cache survives dropping the page cache, so its cold reads (and ZeroFS's) weren't cold.
+- **The gateways on the box beat Hetzner's own S3,** with the box about 0.33 ms away.
+- **16 requests in parallel were limited by the client** (Python and boto3, one thread each): every server landed
+  around 200 PUTs a second, and against a local versitygw the client managed only 290 PUTs and 910 GETs a second.
+  One request at a time shows the server's own latency.
+- **versitygw doesn't fsync by default:** it acknowledges an object before it's durable unless started with
+  `--fsync` (`backend/posix/posix.go`, v1.11.0).
+- **rclone syncs nothing on the box:** its SFTP and SMB backends never fsync, so with no cache a PUT returns once the
+  box has the object, maybe only in its memory.
 
 ## License
 
